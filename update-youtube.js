@@ -6,7 +6,7 @@ const { findConfigPath, loadConfig } = require('./lib/config');
 const { groupSources } = require('./lib/sources');
 const { ensureTools } = require('./lib/tools');
 const {
-  applyLinkRules, assertCookieAccess, backfillInfo, collectTranscripts, downloadSource,
+  applyLinkRules, assertCookieAccess, backfillInfo, downloadSource,
   repairArchivedVideos, runPostSteps, serviceSource
 } = require('./lib/archive');
 const { handleMigrations } = require('./lib/migrate');
@@ -220,7 +220,6 @@ async function main() {
     }
   }
   errors.push(...applyLinkRules(config, tools.appDirectory, options));
-  errors.push(...collectTranscripts(config, options));
   errors.push(...runPostSteps(config, { ...options, entrypoint: __filename }));
   if (errors.length > 0) {
     const unreported = errors.filter(Boolean);

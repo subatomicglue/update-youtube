@@ -1,5 +1,9 @@
 {
   "archiveDirectory": "/path/to/private/video-archive",
+  "transcriptSync": {
+    "apiUrl": "https://edit.example.com/wiki",
+    "apiKey": ""
+  },
   "cookies": {
     "macos": null,
     "windows": null,
@@ -15,9 +19,10 @@
   ],
   "postSteps": [
     {
-      "name": "Deploy transcripts",
+      "name": "Sync SomaLibrary transcripts",
       "enabled": false,
-      "command": "bash -c 'scp -C \"${archiveDir}/Transcripts-YouTube/\"*.srt.json \"user@example-host:/path/to/transcripts/\"'",
+      "command": "node",
+      "args": ["/path/to/update-youtube/sync-transcripts.js", "--config", "/path/to/update-youtube/config.json"],
       "cwd": ".",
       "platforms": ["macos", "linux"]
     }

@@ -7,7 +7,7 @@ const { findConfigPath, mergeConfig, resolveArchive } = require('../lib/config')
 const { groupSources, injectSources, sourceOutputTemplate } = require('../lib/sources');
 const { resolutionAtLeast } = require('../compare');
 const {
-  applyLinkRules, backfillInfo, outputFormat, repairArchivedVideos, videoFormat, _test: archiveTest
+  applyLinkRules, backfillInfo, collectTranscripts, outputFormat, repairArchivedVideos, videoFormat, _test: archiveTest
 } = require('../lib/archive');
 const {
   canonicalSrtJson, convertSrtText, isSrtCompanion, isSrtJsonCompanion
@@ -23,6 +23,8 @@ const {
 } = require('../lib/list-assets');
 const { displayAsset, validateGroup } = require('../lib/validate');
 const { generateTranscriptMarkdown } = require('../lib/transcript-markdown');
+const { sourceMetadata } = require('../lib/transcript-record');
+
 const {
   assertAudioStream, BACKENDS: transcriptBackends, DEFAULT_BACKEND: defaultTranscriptBackend,
   installOutput: installTranscriptOutput, parseArguments: parseTranscriptArguments,
@@ -40,6 +42,24 @@ function test(name, callback) {
     console.error(`not ok - ${name}\n${error.stack}`);
   }
 }
+
+test('transcript metadata uses the best available date without treating file times as certain', () => {
+  const source = __filename;
+  const fileDate = fs.statSync(source).mtime.toISOString();
+  for (const info of [undefined, { upload_date: '20990101' }]) {
+    assert.deepStrictEqual(sourceMetadata('faster-whisper', { source, info }), {
+      sourceType: 'faster-whisper',
+      sourceTimestamp: fileDate,
+      dateOrigin: 'transcript-mtime',
+      dateUncertain: true,
+    });
+  }
+  assert.strictEqual(sourceMetadata('youtube', { source, info: { upload_date: '20250101' } }).dateOrigin,
+    'video-metadata');
+  assert.strictEqual(sourceMetadata('youtube', { source, video: source }).dateOrigin, 'video-mtime');
+  assert.strictEqual(sourceMetadata('youtube', { source }).dateOrigin, 'transcript-mtime');
+  assert.strictEqual(sourceMetadata('hand-edited', { source }).sourceTimestamp, null);
+});
 
 test('custom targets and post-steps append while settings override', () => {
   const result = mergeConfig(
@@ -428,6 +448,75 @@ test('manually authored YouTube subtitles are distinguished from automatic track
   }
 });
 
+test('transcript collection rebuilds staging and prefers the configured backend without metadata', () => {
+  const temporary = fs.mkdtempSync(path.join(require('os').tmpdir(), 'transcript-collect-no-metadata-'));
+  try {
+    const source = path.join(temporary, 'Source');
+    const destination = path.join(temporary, 'Transcripts-YouTube');
+    fs.mkdirSync(source);
+    fs.mkdirSync(destination);
+    fs.writeFileSync(path.join(source, 'Lesson-BQ2SAA08k7k.en.srt.json'), 'youtube');
+    fs.writeFileSync(path.join(source, 'Lesson.faster-whisper.srt.json'), 'whisper');
+    fs.writeFileSync(path.join(destination, 'stale.srt.json'), 'stale');
+    const errors = collectTranscripts({
+      archiveDirectory: temporary,
+      configDirectory: temporary,
+      transcriptDestination: 'Transcripts-YouTube',
+      transcriptDirectories: ['Source']
+    }, { simulate: false });
+    assert.deepStrictEqual(errors, []);
+    assert.deepStrictEqual(fs.readdirSync(destination), ['Lesson.faster-whisper.srt.json']);
+    assert.strictEqual(fs.readFileSync(path.join(destination, 'Lesson.faster-whisper.srt.json'), 'utf8'), 'whisper');
+  } finally {
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+});
+
+test('transcript collection prefers a proven manual YouTube transcript', () => {
+  const temporary = fs.mkdtempSync(path.join(require('os').tmpdir(), 'transcript-collect-manual-'));
+  try {
+    const source = path.join(temporary, 'Source');
+    fs.mkdirSync(source);
+    fs.writeFileSync(path.join(source, 'Lesson-BQ2SAA08k7k.en.srt.json'), 'manual');
+    fs.writeFileSync(path.join(source, 'Lesson.faster-whisper.srt.json'), 'whisper');
+    fs.writeFileSync(path.join(source, 'Lesson.info.json'), JSON.stringify({
+      id: 'BQ2SAA08k7k', subtitles: { en: [] }, automatic_captions: { en: [] }
+    }));
+    const errors = collectTranscripts({
+      archiveDirectory: temporary,
+      configDirectory: temporary,
+      transcriptDestination: 'Transcripts-YouTube',
+      transcriptDirectories: ['Source']
+    }, { simulate: false });
+    assert.deepStrictEqual(errors, []);
+    assert.deepStrictEqual(fs.readdirSync(path.join(temporary, 'Transcripts-YouTube')),
+      ['Lesson-BQ2SAA08k7k.en.srt.json']);
+  } finally {
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+});
+
+test('simulated transcript collection leaves existing staging untouched', () => {
+  const temporary = fs.mkdtempSync(path.join(require('os').tmpdir(), 'transcript-collect-simulate-'));
+  try {
+    const source = path.join(temporary, 'Source');
+    const destination = path.join(temporary, 'Transcripts-YouTube');
+    fs.mkdirSync(source);
+    fs.mkdirSync(destination);
+    fs.writeFileSync(path.join(source, 'Lesson.en.srt.json'), 'source');
+    fs.writeFileSync(path.join(destination, 'stale.srt.json'), 'stale');
+    collectTranscripts({
+      archiveDirectory: temporary,
+      configDirectory: temporary,
+      transcriptDestination: 'Transcripts-YouTube',
+      transcriptDirectories: ['Source']
+    }, { simulate: true });
+    assert.deepStrictEqual(fs.readdirSync(destination), ['stale.srt.json']);
+  } finally {
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+});
+
 test('transcript adapter is materialized from embedded source', () => {
   const temporary = fs.mkdtempSync(path.join(require('os').tmpdir(), 'transcript-adapter-'));
   try {
@@ -598,7 +687,11 @@ test('archive runs treat a valid empty transcript as no speech instead of failur
     assert.deepStrictEqual(errors, []);
     assert(!fs.existsSync(path.join(temporary, 'Music.faster-whisper.srt')));
     const marker = path.join(temporary, 'Music.faster-whisper.srt.json');
-    assert.deepStrictEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), []);
+    const record = JSON.parse(fs.readFileSync(marker, 'utf8'));
+    assert.deepStrictEqual(record.captions, []);
+    assert.strictEqual(record.metadata.sourceType, 'faster-whisper');
+    assert.strictEqual(record.metadata.dateOrigin, 'generation');
+    assert(Number.isFinite(Date.parse(record.metadata.sourceTimestamp)));
     let retries = 0;
     const retryErrors = archiveTest.fetchSubtitles({ configDirectory: temporary, cookies: {} }, {}, temporary, {
       directory: 'videos', archive: 'archive.txt'
